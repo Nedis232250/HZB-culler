@@ -575,9 +575,9 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
 			vertices.GetDimensions(num_uints, stride);
 			if (triangleID_3 + 8 >= num_uints) return;
 
-			float3 xyz  = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3])),     asfloat(vertices[triangleID_3 + 1]));
-			float3 xyz2 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 3])), asfloat(vertices[triangleID_3 + 4]));
-			float3 xyz3 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 6])), asfloat(vertices[triangleID_3 + 7]));
+			float3 xyz  = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3]) * 0.75),     asfloat(vertices[triangleID_3 + 1]));
+			float3 xyz2 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 3]) * 0.75), asfloat(vertices[triangleID_3 + 4]));
+			float3 xyz3 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 6]) * 0.75), asfloat(vertices[triangleID_3 + 7]));
 
 			float minx = min(min(xyz.x, xyz2.x), xyz3.x);
 			float miny = min(min(xyz.y, xyz2.y), xyz3.y);
@@ -587,7 +587,7 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
 			float rect_h = (max(xyz.y, max(xyz2.y, xyz3.y)) - miny) * height;
 
 			// rect is at most 1 texel at this mip, so a 2x2 footprint always covers it
-			uint mip_level_to_sample = (uint)ceil(log2(max(max(rect_w, rect_h), 1.0f)));
+			uint mip_level_to_sample = (uint)floor(log2(max(max(rect_w, rect_h), 1.0f)));
 			float dimension_scaling = 1.0f / (float)(1 << mip_level_to_sample);
 
 			uint max_x_idx = (uint)(width * dimension_scaling) - 1;
@@ -657,6 +657,10 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
 			float3 xyz2 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 3])), asfloat(vertices[triangleID_3 + 4]));
 			float3 xyz3 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 6])), asfloat(vertices[triangleID_3 + 7]));
 
+            xyz.xy *= 0.75;
+            xyz2.xy *= 0.75;
+            xyz3.xy *= 0.75;
+
 			float minx = min(min(xyz.x, xyz2.x), xyz3.x);
 			float miny = min(min(xyz.y, xyz2.y), xyz3.y);
 			float maxx = max(max(xyz.x, xyz2.x), xyz3.x);
@@ -696,7 +700,7 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
     }
 
     HRESULT hr;
-    
+
     hr = D3DCompile(cull_src.c_str(), strlen(cull_src.c_str()), nullptr, nullptr, nullptr, "main", "cs_5_0", compile_flags, 0, &cull_blob, &error_blob);
     if (FAILED(hr)) {
         if (error_blob.Get()->GetBufferSize() > 0) {
