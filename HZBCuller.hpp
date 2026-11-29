@@ -51,7 +51,7 @@ private:
 	
 			VSOutput output;
 
-			float2 xy = unpack_uint_to_2float16(positions_colors[offset]);
+			float2 xy = unpack_uint_to_2float16(positions_colors[offset]) * 0.75; // MASSIVE. TRANSFORM IN HERE, THE OCCLUDER SHADER AND IN THE CULL SHADER.
 			float z = asfloat(positions_colors[offset + 1]);
 
 			output.position = float4(xy, z, 1.0f);
@@ -74,7 +74,7 @@ public:
 		status_buffer_UAV = status_buffer_return.status_buffer_UAV;
 		status_buffer_SRV = status_buffer_return.status_buffer_SRV;
 	}
-	
+
 	void create_HZB_mips(unsigned int width, unsigned int height) {
 		unsigned int num_mips = static_cast<unsigned int>(ceil(log2(static_cast<float>(min(width, height)))));
 		HIZ_mip_textures_views_return HIZ_mip_return = generate_HIZ_mips(width, height, num_mips, device, ctx);
@@ -156,13 +156,13 @@ public:
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUAVs, nullptr);
 		ctx->VSSetShader(vs.Get(), nullptr, 0);
 		ctx->VSSetShaderResources(0, static_cast<unsigned int>(render_SRVs.size()), render_SRVs.data());
-		ctx->PSSetShader(ps.Get(), nullptr, 0);
+		ctx->PSSetShader(nullptr, nullptr, 0);
 		ctx->ClearRenderTargetView(RTV.Get(), clear_color);
 		ctx->ClearDepthStencilView(DSV.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-		ctx->OMSetRenderTargets(1, RTV.GetAddressOf(), DSV.Get()); // Check if I NEED AN RTV
+		ctx->OMSetRenderTargets(0, nullptr, DSV.Get()); // Check if I NEED AN RTV
 		ctx->DrawInstancedIndirect(indirect_buf.Get(), 0);
 		ctx->OMSetRenderTargets(0, nullptr, nullptr); // unbind DSV first
-		
+
 		// ~0.46ms arc 64eu, 5m, no nebula
 		ctx->CopySubresourceRegion(
 			HIZ_buffer_texture.Get(),  // dst
