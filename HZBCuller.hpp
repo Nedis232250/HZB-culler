@@ -28,8 +28,9 @@ private:
 	ComPtr<ID3D11ComputeShader> occluder_shader;
 	std::vector<ComPtr<ID3D11ComputeShader>> shaders;
 	ComPtr<ID3D11VertexShader> vs;
+	ComPtr<ID3D11VertexShader> nocc_vs;
 	bool debug;
-	const std::string vs_src = R"(
+	const std::string vs_src_start = R"(
 		StructuredBuffer<uint> positions_colors : register(t0);
 		StructuredBuffer<uint> triangle_status : register(t1);
 
@@ -44,17 +45,26 @@ private:
 			unpacked.y = f16tof32(packed >> 16);
 			return unpacked;
 		}
-
+	)";
+	const std::string vs_intermediate_const = R"(
+		float3 transform(float3 xyz) {
+			xyz.xy *= 0.75;
+			return xyz;
+		}
+	)";
+	const std::string vs_src_end = R"(
 		VSOutput main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
 			uint triangle_ID = triangle_status[instanceID]; // actual triangle offset
 			uint offset = triangle_ID * 9 + vertexID * 3;
 	
 			VSOutput output;
 
-			float2 xy = unpack_uint_to_2float16(positions_colors[offset]) * 0.75; // MASSIVE. TRANSFORM IN HERE, THE OCCLUDER SHADER AND IN THE CULL SHADER.
+			float2 xy = unpack_uint_to_2float16(positions_colors[offset]);// * 0.75; // MASSIVE. TRANSFORM IN HERE, THE OCCLUDER SHADER AND IN THE CULL SHADER.
 			float z = asfloat(positions_colors[offset + 1]);
 
-			output.position = float4(xy, z, 1.0f);
+			float3 xyz = transform(float3(xy, z));
+
+			output.position = float4(xyz, 1.0f);
 			output.color = positions_colors[offset + 2];
 
 			return output;
@@ -73,6 +83,37 @@ public:
 		status_buffer = status_buffer_return.status_buffer;
 		status_buffer_UAV = status_buffer_return.status_buffer_UAV;
 		status_buffer_SRV = status_buffer_return.status_buffer_SRV;
+
+		const std::string nocc_vs_src = R"(
+			StructuredBuffer<uint> positions_colors : register(t0);
+
+			struct VSOutput {
+				float4 position : SV_Position;
+				uint color : TEXCOORD0;
+			};
+
+			float2 unpack_uint_to_2float16(uint packed) {
+				float2 unpacked;
+				unpacked.x = f16tof32(packed & 0xFFFF);
+				unpacked.y = f16tof32(packed >> 16);
+				return unpacked;
+			}
+
+			VSOutput main(uint vertexID : SV_VertexID) {
+				uint offset = vertexID * 3; // 3 uints per vertex, plain non-indexed Draw
+
+				VSOutput output;
+				float2 xy = unpack_uint_to_2float16(positions_colors[offset]);
+				float z = asfloat(positions_colors[offset + 1]);
+
+				output.position = float4(xy * 0.75, z, 1.0f);
+				output.color = positions_colors[offset + 2];
+				return output;
+			}
+		)";
+
+		ComPtr<ID3DBlob> nocc_blob = compile_shader(nocc_vs_src, "vs_5_0", "No-cull VS");
+		device->CreateVertexShader(nocc_blob->GetBufferPointer(), nocc_blob->GetBufferSize(), nullptr, &nocc_vs);
 	}
 
 	void create_HZB_mips(unsigned int width, unsigned int height) {
@@ -97,22 +138,13 @@ public:
 
 	void create_HZB_shaders(unsigned int width, unsigned int height) {
 		shader_data = downscale_parser(generate_downscale_shader_lines(width, height));
-		shader_return shaders_return = generate_shaders(device, shader_data, debug);
+		shader_return shaders_return = generate_shaders(device, shader_data, debug, vs_intermediate_const);
 		cull_shader = shaders_return.cull_shader;
 		occluder_shader = shaders_return.occluder_shader;
 		shaders = shaders_return.shaders;
+		std::string vs_src = vs_src_start + vs_intermediate_const + vs_src_end;
 
-		ComPtr<ID3DBlob> shader_blob;
-		ComPtr<ID3DBlob> error_blob;
-		HRESULT hr;
-
-		hr = D3DCompile(vs_src.c_str(), strlen(vs_src.c_str()), nullptr, nullptr, nullptr, "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader_blob, &error_blob);
-		if (FAILED(hr)) {
-			if (error_blob.Get()->GetBufferSize() > 0) {
-				OutputDebugStringA((const char*)error_blob.Get()->GetBufferPointer());
-			}
-		}
-
+		ComPtr<ID3DBlob> shader_blob = compile_shader(vs_src, "vs_5_0", "Vertex Shader");
 		device->CreateVertexShader(shader_blob.Get()->GetBufferPointer(), shader_blob.Get()->GetBufferSize(), nullptr, &vs);
 	}
 
@@ -136,72 +168,58 @@ public:
 		status_buffer_SRV = status_buffer_return.status_buffer_SRV;
 	}
 
-	std::vector<ID3D11ShaderResourceView*> cull(ComPtr<ID3D11ShaderResourceView> vertex_buffer_SRV, unsigned int dispatchX, ComPtr<ID3D11PixelShader> ps, float* clear_color, unsigned int width, unsigned int height, DSV_return DSV_struct, ComPtr<ID3D11RenderTargetView> RTV, CullGpuTimer& cull_timer) {
-		unsigned int num_mips = static_cast<unsigned int>(ceil(log2(static_cast<float>(min(width, height)))));
-		std::vector<ID3D11ShaderResourceView*> render_SRVs = { vertex_buffer_SRV.Get(), status_buffer_SRV.Get() };
-		std::vector<ID3D11ShaderResourceView*> cull_SRVs = { HIZ_full_SRV.Get(), vertex_buffer_SRV.Get() };
-		ComPtr<ID3D11DepthStencilView> DSV = DSV_struct.DSV;
-		ComPtr<ID3D11Texture2D> DSV_tex = DSV_struct.DSV_tex;
-
-		// ~3.85ms arc 64eu, 5m, no nebula
-		for (unsigned int i = 0; i < HIZ_buffer_texture_SRVs.size(); i++) {
-			render_SRVs.push_back(HIZ_buffer_texture_SRVs.at(i).Get());
-		}
+	void select_occluders(unsigned int num_triangles, ComPtr<ID3D11ShaderResourceView> positions_buffer_SRV) {
+		unsigned int dispatchX = (static_cast<unsigned int>(num_triangles) + 127) / 128;
 
 		ctx->CSSetShader(occluder_shader.Get(), nullptr, 0);
-		ctx->CSSetShaderResources(0, 1, vertex_buffer_SRV.GetAddressOf());
+		ctx->CSSetShaderResources(0, 1, positions_buffer_SRV.GetAddressOf());
 		ctx->CSSetUnorderedAccessViews(0, 1, status_buffer_UAV.GetAddressOf(), &zero);
 		ctx->Dispatch(dispatchX, 1, 1);
+	}
+
+	void copy_results_to_RENDERPIPELINE() {
 		ctx->CopyStructureCount(indirect_buf.Get(), 4, status_buffer_UAV.Get());
+	}
+
+	void rasterize_occluders(ComPtr<ID3D11ShaderResourceView> vertex_buffer_SRV, DSV_return DSV_struct) {
+		std::vector<ID3D11ShaderResourceView*> render_SRVs = { vertex_buffer_SRV.Get(), status_buffer_SRV.Get() };
+
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUAVs, nullptr);
 		ctx->VSSetShader(vs.Get(), nullptr, 0);
 		ctx->VSSetShaderResources(0, static_cast<unsigned int>(render_SRVs.size()), render_SRVs.data());
 		ctx->PSSetShader(nullptr, nullptr, 0);
-		ctx->ClearRenderTargetView(RTV.Get(), clear_color);
-		ctx->ClearDepthStencilView(DSV.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-		ctx->OMSetRenderTargets(0, nullptr, DSV.Get()); // Check if I NEED AN RTV
+		ctx->OMSetRenderTargets(0, nullptr, DSV_struct.DSV.Get()); // Check if I NEED AN RTV
 		ctx->DrawInstancedIndirect(indirect_buf.Get(), 0);
 		ctx->OMSetRenderTargets(0, nullptr, nullptr); // unbind DSV first
+	}
 
-		// ~0.46ms arc 64eu, 5m, no nebula
-		ctx->CopySubresourceRegion(
-			HIZ_buffer_texture.Get(),  // dst
-			0,              // dst subresource (mip 0)
-			0, 0, 0,        // dst x y z
-			DSV_tex.Get(),  // src
-			0,              // src subresource
-			nullptr         // src box (nullptr = whole texture)
-		);
+	void downsample_depth_buffer(DSV_return DSV_struct, unsigned int width, unsigned int height) {
+		unsigned int num_mips = static_cast<unsigned int>(ceil(log2(static_cast<float>(min(width, height)))));
+
+		ctx->CopySubresourceRegion(HIZ_buffer_texture.Get(), 0, 0, 0, 0, DSV_struct.DSV_tex.Get(), 0, nullptr);
 
 		for (unsigned int i = 0; i < num_mips - 1; i++) {
 			ctx->CSSetShader(shaders.at(i).Get(), nullptr, 0);
 			ctx->CSSetShaderResources(0, 1, HIZ_buffer_texture_SRVs.at(i).GetAddressOf());
 			ctx->CSSetUnorderedAccessViews(0, 1, HIZ_buffer_texture_UAVs_B.at(i + 1).GetAddressOf(), nullptr);
 			ctx->Dispatch(shader_data.at(i).dispatchx, shader_data.at(i).dispatchy, 1);
-
-			ctx->CopySubresourceRegion(
-				HIZ_buffer_texture.Get(),  // dst
-				i + 1,              // dst subresource (mip 1)
-				0, 0, 0,        // dst x y z
-				HIZ_buffer_texture_B.Get(),  // src
-				i + 1,              // src subresource
-				nullptr         // src box (nullptr = whole texture)
-			);
+			ctx->CopySubresourceRegion(HIZ_buffer_texture.Get(), i + 1, 0, 0, 0, HIZ_buffer_texture_B.Get(), i + 1, nullptr);
 		}
-		ctx->VSSetShaderResources(0, 2, nullSRVs);
+	}
 
-		// ~3.8ms arc 64eu, 5m, no nebula
+	ComPtr<ID3D11ShaderResourceView> cull(ComPtr<ID3D11ShaderResourceView> _3dposition_buffer_SRV, unsigned int num_triangles) {
+		std::vector<ID3D11ShaderResourceView*> cull_SRVs = { HIZ_full_SRV.Get(), _3dposition_buffer_SRV.Get() };
+		unsigned int dispatchX = (static_cast<unsigned int>(num_triangles) + 127) / 128;
+
 		ctx->CSSetShader(cull_shader.Get(), nullptr, 0);
 		ctx->CSSetShaderResources(0, static_cast<unsigned int>(cull_SRVs.size()), cull_SRVs.data());
 		ctx->CSSetUnorderedAccessViews(0, 1, status_buffer_UAV.GetAddressOf(), &zero);
 		ctx->CSSetConstantBuffers(0, 1, dimensions_buffer.GetAddressOf());
 		ctx->Dispatch(dispatchX, 1, 1);
-		ctx->CopyStructureCount(indirect_buf.Get(), 4, status_buffer_UAV.Get());
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUAVs, nullptr);
 		ctx->CSSetShaderResources(0, 2, nullSRVs); // also unbind CS SRVs
-		ctx->VSSetShader(vs.Get(), nullptr, 0);
 
-		return render_SRVs;
+		return status_buffer_SRV;
 	}
 
 	void draw_indirect() {
@@ -211,6 +229,10 @@ public:
 
 	void set_default_vs() {
 		ctx->VSSetShader(vs.Get(), nullptr, 0);
+	}
+
+	void set_nocc() {
+		ctx->VSSetShader(nocc_vs.Get(), nullptr, 0);
 	}
 };
 
