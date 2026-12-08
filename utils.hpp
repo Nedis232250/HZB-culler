@@ -16,6 +16,7 @@
 #include <thread>
 #include <cstring>
 #include <wrl/client.h>
+#include <d3d11.h>
 
 using high_resolution_clock = std::chrono::time_point<std::chrono::high_resolution_clock>;
 using namespace Microsoft::WRL;
@@ -31,6 +32,19 @@ struct FPSReturn {
     unsigned long long frames_passed;
     double seconds_passed;
 };
+
+static ComPtr<ID3DBlob> compile_shader(const std::string& src, const char* target, const char* name) {
+    ComPtr<ID3DBlob> blob, err;
+    HRESULT hr = D3DCompile(src.c_str(), src.size(), name, nullptr, nullptr, "main", target,
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+    if (FAILED(hr)) {
+        const char* msg = err ? static_cast<const char*>(err->GetBufferPointer()) : "unknown error";
+        OutputDebugStringA(msg);
+        std::cout << "[" << name << "] compile failed:\n" << msg << "\n";
+        return nullptr;
+    }
+    return blob;
+}
 
 // AI Generated boilerplate
 void attach_console() {
@@ -86,87 +100,6 @@ int find_cores() {
 // (update this count)
 //
 // AI Generated boilerplate
-std::vector<float> load_vertices(const char* path, unsigned long long num_triangles, unsigned int kThreads) {
-    if (kThreads == 0) {
-        kThreads = static_cast<unsigned int>(find_cores());
-        if (kThreads == 0) kThreads = 4;
-    }
-
-    constexpr size_t kFloatsPerVertex = 7;
-    constexpr size_t kNoFail = ~size_t(0);  // sentinel; avoids max() entirely
-
-    // 1. Slurp the file (std::string guarantees a trailing '\0' for strtof).
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        std::cout << "failed to open file\n";
-        return {};
-    }
-    const std::streamsize size = file.tellg();
-    file.seekg(0);
-    std::string buf(static_cast<size_t>(size), '\0');
-    file.read(buf.data(), size);
-
-    // 2. Index the first num_triangles*3 non-blank lines (one vertex per line).
-    const size_t max_vertices = static_cast<size_t>(num_triangles * 3ULL);
-    std::vector<size_t> line_starts;
-    for (size_t pos = 0; pos < buf.size() && line_starts.size() < max_vertices;) {
-        size_t eol = buf.find('\n', pos);
-        if (eol == std::string::npos) eol = buf.size();
-        size_t i = pos;
-        while (i < eol && std::isspace(static_cast<unsigned char>(buf.at(i)))) ++i;
-        if (i < eol) line_starts.push_back(pos);  // skip blank lines
-        pos = eol + 1;
-    }
-
-    const size_t n = line_starts.size();
-    std::vector<float> result(n * kFloatsPerVertex);
-    std::vector<size_t> first_fail(kThreads, kNoFail);
-
-    // 3. Parse one line into 7 floats; returns false on malformed input.
-    auto parse_line = [&](size_t start, float* out) -> bool {
-        const char* p = buf.c_str() + start;
-        const char* eol = std::strchr(p, '\n');
-        if (!eol) eol = buf.c_str() + buf.size();
-        for (size_t k = 0; k < kFloatsPerVertex; ++k) {
-            char* end;
-            out[k] = std::strtof(p, &end);
-            if (end == p || end > eol) return false;
-            p = end;
-            if (k + 1 < kFloatsPerVertex) {
-                while (*p == ' ' || *p == '\t') ++p;
-                if (*p != ',') return false;
-                ++p;
-            }
-        }
-        return true;  // trailing comma (if any) is simply ignored
-        };
-
-    // 4. Each thread handles a contiguous block of lines.
-    const size_t chunk = (n + kThreads - 1) / kThreads;
-    std::vector<std::thread> threads;
-    for (unsigned t = 0; t < kThreads; ++t) {
-        const size_t begin = t * chunk;
-        const size_t end = (std::min)(n, begin + chunk);  // parenthesized: macro-safe
-        if (begin >= end) break;
-        threads.emplace_back([&, t, begin, end] {
-            for (size_t i = begin; i < end; ++i) {
-                if (!parse_line(line_starts.at(i), &result.at(i * kFloatsPerVertex))) {
-                    first_fail.at(t) = i;
-                    return;
-                }
-            }
-            });
-    }
-    for (auto& th : threads) th.join();
-
-    // 5. Match the original's behavior: stop at the first malformed vertex.
-    const size_t fail = *std::min_element(first_fail.begin(), first_fail.end());
-    if (fail != kNoFail)
-        result.resize(fail * kFloatsPerVertex);
-
-    return result;
-}
-
 std::vector<float> read_f32_file(const std::string& filename, unsigned int count, unsigned int kThreads) {
     if (kThreads == 0) {
         kThreads = static_cast<unsigned int>(find_cores());
@@ -280,13 +213,27 @@ uint32_t pack_rgba_to_argb(float r, float g, float b, float a) {
         | (uint32_t)bi;
 }
 
-std::vector<unsigned int> compress_vertices(std::vector<float> vertices) {
+std::vector<unsigned int> compress_vertices(const std::vector<float>& vertices) {
     std::vector<unsigned int> result;
 
     for (unsigned int i = 0; i < vertices.size(); i += 7) {
         result.push_back(pack_float2_to_half2(vertices.at(i), vertices.at(i + 1)));
         result.push_back(std::bit_cast<uint32_t>(vertices.at(i + 2)));
         result.push_back(pack_rgba_to_argb(vertices.at(i + 3), vertices.at(i + 4), vertices.at(i + 5), vertices.at(i + 6)));
+    }
+
+    return result;
+}
+
+std::vector<unsigned int> compress_positions(const std::vector<float>& vertices) {
+    constexpr std::size_t floats_per_vertex = 7;
+    const std::size_t num_vertices = vertices.size() / floats_per_vertex;
+
+    std::vector<unsigned int> result(num_vertices);
+
+    for (std::size_t i = 0; i < num_vertices; i++) {
+        const float* v = vertices.data() + i * floats_per_vertex;
+        result[i] = pack_float2_to_half2(v[0], v[1]);
     }
 
     return result;
@@ -426,7 +373,7 @@ swapchain_return create_swapchain(unsigned int width, unsigned int height, HWND 
     sc_desc.OutputWindow = window;
     sc_desc.SampleDesc.Count = 1;
     sc_desc.Windowed = TRUE;
-    sc_desc.Flags = 0;
+    sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
     factory->CreateSwapChain(device.Get(), &sc_desc, &swapchain);
@@ -544,10 +491,16 @@ struct shader_return {
     std::vector<ComPtr<ID3D11ComputeShader>> shaders;
 };
 
-shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscale_return_structure> shader_data, bool debug) {
+shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscale_return_structure> shader_data, bool debug, std::string transformations) {
     std::string cull_src = R"(
+        struct triangles_input {
+            uint minxy;
+            uint maxxy;
+            float minz;
+        };
+
 		Texture2D<float> input_tex : register(t0);
-		StructuredBuffer<uint> vertices : register(t1);
+		StructuredBuffer<triangles_input> vertices : register(t1);
 		AppendStructuredBuffer<uint> cull_result : register(u0);
 		cbuffer dimensions : register(b0) {
 			uint dwidth;
@@ -563,52 +516,68 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
 
 		float2 ndc_to_uv(float2 ndc) {
 			return ndc * float2(0.5f, -0.5f) + 0.5f; // [-1,1] -> [0,1]
-		}
+		})" + transformations + R"(
 
 		[numthreads(128, 1, 1)]
 		void main(uint3 threadID : SV_DispatchThreadID) {
 			uint ID = threadID.x;
-			uint triangleID_3 = ID * 9;
+            float hzb_max;
 
 			// The dispatch rounds up to a multiple of 128, so skip threads past the last triangle
 			uint num_uints, stride;
 			vertices.GetDimensions(num_uints, stride);
-			if (triangleID_3 + 8 >= num_uints) return;
-
-			float3 xyz  = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3]) * 0.75),     asfloat(vertices[triangleID_3 + 1]));
-			float3 xyz2 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 3]) * 0.75), asfloat(vertices[triangleID_3 + 4]));
-			float3 xyz3 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 6]) * 0.75), asfloat(vertices[triangleID_3 + 7]));
-
-			float minx = min(min(xyz.x, xyz2.x), xyz3.x);
-			float miny = min(min(xyz.y, xyz2.y), xyz3.y);
+			if (ID >= num_uints) return;
+            triangles_input data = vertices[ID];
+            
+            float2 minxy = ndc_to_uv(transform(float3(unpack_uint_to_2float16(data.minxy), 1.0f)).xy);
+			float minx = minxy.x;
+			float miny = minxy.y;
 			uint width = dwidth;
 			uint height = dheight;
-			float rect_w = (max(xyz.x, max(xyz2.x, xyz3.x)) - minx) * width;
-			float rect_h = (max(xyz.y, max(xyz2.y, xyz3.y)) - miny) * height;
+            float2 maxxy = ndc_to_uv(transform(float3(unpack_uint_to_2float16(data.maxxy), 1.0f)).xy);
+			float rect_w = (maxxy.x - minx) * width;
+			float rect_h = (maxxy.y - miny) * height;
 
 			// rect is at most 1 texel at this mip, so a 2x2 footprint always covers it
-			uint mip_level_to_sample = (uint)floor(log2(max(max(rect_w, rect_h), 1.0f)));
-			float dimension_scaling = 1.0f / (float)(1 << mip_level_to_sample);
+            uint mip_level_to_sample = (uint)ceil(log2(max(max(rect_w, rect_h), 1.0f)));            
+            if (mip_level_to_sample < 3) {
+                // mip 0, 1 or 2 requested: test against mip 3 (each texel = max depth of an 8x8 pixel block)
+                const int mip = 3;
+                uint max_x_idx = ((width  + 7) >> 3) - 1;   // mip 3 size = ceil(width / 8)
+                uint max_y_idx = ((height + 7) >> 3) - 1;
 
-			uint max_x_idx = (uint)(width * dimension_scaling) - 1;
-			uint max_y_idx = (uint)(height * dimension_scaling) - 1;
+                uint2 base = uint2(minx * width * 0.125f, miny * height * 0.125f);
 
-			uint2 base_coords = uint2((uint)(minx * width * dimension_scaling), (uint)(miny * height * dimension_scaling));
-			uint2 bottom_left_coords  = clamp(base_coords, uint2(0, 0), uint2(max_x_idx, max_y_idx));
-			uint2 bottom_right_coords = uint2(clamp(bottom_left_coords.x + 1, 0, max_x_idx), bottom_left_coords.y);
-			uint2 top_left_coords     = uint2(bottom_left_coords.x, clamp(bottom_left_coords.y + 1, 0, max_y_idx));
-			uint2 top_right_coords    = uint2(clamp(bottom_left_coords.x + 1, 0, max_x_idx), clamp(bottom_left_coords.y + 1, 0, max_y_idx));
+                uint2 bl = min(base, uint2(max_x_idx, max_y_idx));
+                uint2 br = uint2(min(bl.x + 1, max_x_idx), bl.y);
+                uint2 tl = uint2(bl.x, min(bl.y + 1, max_y_idx));
+                uint2 tr = uint2(br.x, tl.y);
 
-			float bottom_left_depth  = input_tex.Load(int3(bottom_left_coords,  mip_level_to_sample));
-			float bottom_right_depth = input_tex.Load(int3(bottom_right_coords, mip_level_to_sample));
-			float top_left_depth     = input_tex.Load(int3(top_left_coords,     mip_level_to_sample));
-			float top_right_depth    = input_tex.Load(int3(top_right_coords,    mip_level_to_sample));
+                hzb_max = max(max(input_tex.Load(int3(bl, mip)), input_tex.Load(int3(br, mip))),
+                              max(input_tex.Load(int3(tl, mip)), input_tex.Load(int3(tr, mip))));
+            } else {
+			    float dimension_scaling = 1.0f / (float)(1 << mip_level_to_sample);
 
-			// Farthest occluder depth anywhere in the footprint (upper bound on D(p))
-			float hzb_max = max(max(bottom_left_depth, bottom_right_depth), max(top_left_depth, top_right_depth));
+			    uint max_x_idx = (uint)(width * dimension_scaling) - 1;
+			    uint max_y_idx = (uint)(height * dimension_scaling) - 1;
+
+			    uint2 base_coords = uint2((uint)(minx * width * dimension_scaling), (uint)(miny * height * dimension_scaling));
+			    uint2 bottom_left_coords  = clamp(base_coords, uint2(0, 0), uint2(max_x_idx, max_y_idx));
+			    uint2 bottom_right_coords = uint2(clamp(bottom_left_coords.x + 1, 0, max_x_idx), bottom_left_coords.y);
+			    uint2 top_left_coords     = uint2(bottom_left_coords.x, clamp(bottom_left_coords.y + 1, 0, max_y_idx));
+			    uint2 top_right_coords    = uint2(clamp(bottom_left_coords.x + 1, 0, max_x_idx), clamp(bottom_left_coords.y + 1, 0, max_y_idx));
+
+			    float bottom_left_depth  = input_tex.Load(int3(bottom_left_coords,  mip_level_to_sample));
+			    float bottom_right_depth = input_tex.Load(int3(bottom_right_coords, mip_level_to_sample));
+			    float top_left_depth     = input_tex.Load(int3(top_left_coords,     mip_level_to_sample));
+			    float top_right_depth    = input_tex.Load(int3(top_right_coords,    mip_level_to_sample));
+
+			    // Farthest occluder depth anywhere in the footprint (upper bound on D(p))
+			    hzb_max = max(max(bottom_left_depth, bottom_right_depth), max(top_left_depth, top_right_depth));
+            }
 
 			// Nearest point of the triangle (depth is affine with w = 1, so the minimum is at a vertex)
-			float tri_near_z = min(xyz.z, min(xyz2.z, xyz3.z));
+			float tri_near_z = data.minz;
 
 			// Keep the triangle if any part of it could be in front of the occluders
 			if (tri_near_z <= hzb_max) {
@@ -618,10 +587,8 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
 	)";
 
     std::string occluder_src = R"(
-		StructuredBuffer<uint> vertices : register(t0);
+		StructuredBuffer<uint3> vertices : register(t0);
 		AppendStructuredBuffer<uint> occluder_result : register(u0);
-
-		#define _12sqrt3 (12 * sqrt(3))
 
 		float2 unpack_uint_to_2float16(uint packed) {
 			float2 unpacked;
@@ -642,55 +609,42 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
 
 		float shoelace(float2 v1, float2 v2, float2 v3) {
 			return 0.5 * abs((v2.x - v1.x) * (v3.y - v1.y) - (v3.x - v1.x) * (v2.y - v1.y));
-		}
-
-		float isoperimetric_quotient(float perimiter, float area) {
-			return _12sqrt3 * area / perimiter;
-		}
-
+		})" + transformations + R"(
 		[numthreads(128, 1, 1)]
 		void main(uint3 threadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID, uint3 group_threadID : SV_GroupThreadID) {
 			uint ID = threadID.x;
-			uint triangleID_3 = ID * 9;
 
-			float3 xyz = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3])), asfloat(vertices[triangleID_3 + 1]));
-			float3 xyz2 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 3])), asfloat(vertices[triangleID_3 + 4]));
-			float3 xyz3 = float3(ndc_to_uv(unpack_uint_to_2float16(vertices[triangleID_3 + 6])), asfloat(vertices[triangleID_3 + 7]));
+            uint3 data = vertices[ID];
+			float2 xy = ndc_to_uv(transform(float3(unpack_uint_to_2float16(data.x), 1.0f)).xy);
+			float2 xy2 = ndc_to_uv(transform(float3(unpack_uint_to_2float16(data.y), 1.0f)).xy);
+			float2 xy3 = ndc_to_uv(transform(float3(unpack_uint_to_2float16(data.z), 1.0f)).xy);
 
-            xyz.xy *= 0.75;
-            xyz2.xy *= 0.75;
-            xyz3.xy *= 0.75;
-
-			float minx = min(min(xyz.x, xyz2.x), xyz3.x);
-			float miny = min(min(xyz.y, xyz2.y), xyz3.y);
-			float maxx = max(max(xyz.x, xyz2.x), xyz3.x);
-			float maxy = max(max(xyz.y, xyz2.y), xyz3.y);
+			float minx = min(min(xy.x, xy2.x), xy3.x);
+			float miny = min(min(xy.y, xy2.y), xy3.y);
+			float maxx = max(max(xy.x, xy2.x), xy3.x);
+			float maxy = max(max(xy.y, xy2.y), xy3.y);
 
 			float width = maxx - minx;
 			float height = maxy - miny;
 
-			float perimiter = distance(xyz.xy, xyz2.xy) + distance(xyz2.xy, xyz3.xy) + distance(xyz3.xy, xyz.xy);
-			float area = shoelace(xyz.xy, xyz2.xy, xyz3.xy);
+			float perimiter = distance(xy.xy, xy2.xy) + distance(xy2.xy, xy3.xy) + distance(xy3.xy, xy.xy);
+			float area = shoelace(xy.xy, xy2.xy, xy3.xy);
 
-			float score = area * isoperimetric_quotient(perimiter, area);
+			float score = pow(area, 2) / perimiter;
 	
 			//occluder_result.Append(ID);
-			if (score > 0.0000175) {
+			if (score > 0.00000084197) {
 				occluder_result.Append(ID);
 			}
 		}
 	)";
 
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3DBlob> vs_blob;
     ComPtr<ID3D11PixelShader> ps;
-    ComPtr<ID3DBlob> ps_blob;
     ComPtr<ID3D11ComputeShader> cull_shader;
-    ComPtr<ID3DBlob> cull_blob;
     ComPtr<ID3D11VertexShader> nocull_vs;
-    ComPtr<ID3DBlob> nocull_blob;
     ComPtr<ID3D11ComputeShader> occluder_shader;
-    ComPtr<ID3DBlob> occluder_blob;
+    ComPtr<ID3DBlob> shader_blob;
     ComPtr<ID3DBlob> error_blob;
 
     unsigned int compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
@@ -699,35 +653,16 @@ shader_return generate_shaders(ComPtr<ID3D11Device> device, std::vector<downscal
         compile_flags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
     }
 
-    HRESULT hr;
-
-    hr = D3DCompile(cull_src.c_str(), strlen(cull_src.c_str()), nullptr, nullptr, nullptr, "main", "cs_5_0", compile_flags, 0, &cull_blob, &error_blob);
-    if (FAILED(hr)) {
-        if (error_blob.Get()->GetBufferSize() > 0) {
-            OutputDebugStringA((const char*)error_blob.Get()->GetBufferPointer());
-        }
-    }
-    hr = D3DCompile(occluder_src.c_str(), strlen(occluder_src.c_str()), nullptr, nullptr, nullptr, "main", "cs_5_0", compile_flags, 0, &occluder_blob, &error_blob);
-    if (FAILED(hr)) {
-        if (error_blob.Get()->GetBufferSize() > 0) {
-            OutputDebugStringA((const char*)error_blob.Get()->GetBufferPointer());
-        }
-    }
-
-    device->CreateComputeShader(cull_blob.Get()->GetBufferPointer(), cull_blob.Get()->GetBufferSize(), nullptr, &cull_shader);
-    device->CreateComputeShader(occluder_blob.Get()->GetBufferPointer(), occluder_blob.Get()->GetBufferSize(), nullptr, &occluder_shader);
+    shader_blob = compile_shader(cull_src, "cs_5_0", "Cull Shader");
+    device->CreateComputeShader(shader_blob.Get()->GetBufferPointer(), shader_blob.Get()->GetBufferSize(), nullptr, &cull_shader);
+    shader_blob = compile_shader(occluder_src, "cs_5_0", "Occluder Shader");
+    device->CreateComputeShader(shader_blob.Get()->GetBufferPointer(), shader_blob.Get()->GetBufferSize(), nullptr, &occluder_shader);
 
     std::vector<ComPtr<ID3D11ComputeShader>> shaders(shader_data.size());
     for (unsigned int i = 0; i < shader_data.size(); i++) {
-        ComPtr<ID3DBlob> cs_blob_loop;
-        D3DCompile(shader_data.at(i).shader_string.c_str(), strlen(shader_data.at(i).shader_string.c_str()), nullptr, nullptr, nullptr, "main", "cs_5_0", compile_flags, 0, &cs_blob_loop, &error_blob);
-        if (FAILED(hr)) {
-            if (error_blob.Get()->GetBufferSize() > 0) {
-                OutputDebugStringA((const char*)error_blob.Get()->GetBufferPointer());
-            }
-        }
-
-        device->CreateComputeShader(cs_blob_loop.Get()->GetBufferPointer(), cs_blob_loop.Get()->GetBufferSize(), nullptr, &shaders.at(i));
+        std::string name = "Downsample shader #" + std::to_string(i);
+        shader_blob = compile_shader(shader_data.at(i).shader_string, "cs_5_0", name.c_str());
+        device->CreateComputeShader(shader_blob.Get()->GetBufferPointer(), shader_blob.Get()->GetBufferSize(), nullptr, &shaders.at(i));
     }
 
     return { cull_shader, occluder_shader, shaders };
@@ -743,8 +678,7 @@ std::vector<std::string> generate_downscale_shader_lines(unsigned int width, uns
 
         if (outputres.at(0) % 32 == 0) {
             numthreadsx = 32;
-        }
-        else {
+        } else {
             for (unsigned int i = 1; i < 6; i++) {
                 if (unsigned int(unsigned int(outputres.at(0)) % unsigned int(pow(2, i))) != 0) {
                     numthreadsx = unsigned int(pow(2, i - 1));
@@ -755,8 +689,7 @@ std::vector<std::string> generate_downscale_shader_lines(unsigned int width, uns
 
         if (outputres.at(1) % 32 == 0) {
             numthreadsy = 32;
-        }
-        else {
+        } else {
             for (unsigned int i = 1; i < 6; i++) {
                 if (unsigned int(unsigned int(outputres.at(1)) % unsigned int(pow(2, i))) != 0) {
                     numthreadsy = int(pow(2, i - 1));
@@ -872,10 +805,7 @@ bool is_int(std::string_view str) {
     return ec == std::errc() && ptr == str.data() + str.size();
 }
 
-#include <d3d11.h>
-
-struct CullGpuTimer
-{
+struct GPUTimer {
     static constexpr UINT FRAMES = 5;
 
     struct Slot {
@@ -887,8 +817,7 @@ struct CullGpuTimer
     UINT   index = 0;
     double cull_ms = 0.0; // GPU time of everything inside cull()
 
-    void init(ID3D11Device* device)
-    {
+    GPUTimer(ID3D11Device* device) {
         D3D11_QUERY_DESC desc{};
         for (Slot& s : slots) {
             desc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
@@ -899,16 +828,14 @@ struct CullGpuTimer
         }
     }
 
-    void begin(ID3D11DeviceContext* ctx)
-    {
+    void begin(ID3D11DeviceContext* ctx) {
         Slot& s = slots[index];
         if (s.pending) { read(ctx, s); s.pending = false; }
         ctx->Begin(s.disjoint.Get());
         ctx->End(s.ts_begin.Get());
     }
 
-    void end(ID3D11DeviceContext* ctx)
-    {
+    void end(ID3D11DeviceContext* ctx) {
         Slot& s = slots[index];
         ctx->End(s.ts_end.Get());
         ctx->End(s.disjoint.Get());
@@ -917,8 +844,7 @@ struct CullGpuTimer
     }
 
 private:
-    void read(ID3D11DeviceContext* ctx, Slot& s)
-    {
+    void read(ID3D11DeviceContext* ctx, Slot& s) {
         const UINT f = D3D11_ASYNC_GETDATA_DONOTFLUSH;
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
         UINT64 t0 = 0, t1 = 0;
@@ -929,3 +855,312 @@ private:
         cull_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dj.Frequency);
     }
 };
+
+std::string return_nebula() {
+    return R"(
+				// =====================================================================
+				//  "Stained Glass Nebula" pixel shader (integrated-GPU edition)
+				//  Inputs used: SV_Position + packed ARGB colour. Nothing else.
+				//  No buffers, no UAVs, no SRVs, no cbuffers, no samplers.
+				//
+				//  Per pixel (once, no supersampling):
+				//    - one domain warp: 3 fBm calls x WARP_OCTAVES of value noise
+				//    - normal from screen-space derivatives (free, no extra noise)
+				//    - 3x3 Voronoi for the glass cells and lead lines
+				//    - NEBULA_STEPS-step gyroid glow
+				// =====================================================================
+
+				struct VSOutput {
+					float4 position : SV_Position;
+					uint   color    : TEXCOORD0;
+				};
+
+				#define WARP_OCTAVES  24     // 3..5. Each step adds about 25% to the noise cost
+				#define NEBULA_STEPS  16     // 4..16. Set to 0 to turn the nebula off
+				#define PI   3.14159265
+				#define TAU  6.28318531
+
+				// ---------------------------------------------------------------------
+				float4 unpackARGB(uint packed) {
+					float4 color;
+					color.b = float( packed        & 0xFF);
+					color.g = float((packed >> 8)  & 0xFF);
+					color.r = float((packed >> 16) & 0xFF);
+					color.a = float((packed >> 24) & 0xFF);
+					return color / 255.0f;
+				}
+
+				// ---------------------------------------------------------------------
+				//  Hashing: one PCG round per lattice point
+				// ---------------------------------------------------------------------
+				uint pcg(uint v) {
+					uint state = v * 747796405u + 2891336453u;
+					uint word  = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+					return (word >> 22u) ^ word;
+				}
+
+				uint hashCell(int2 c, uint seed) {
+					return pcg(asuint(c.x) * 1597334673u ^ asuint(c.y) * 3812015801u ^ seed);
+				}
+
+				float hashI(int2 c, uint seed) {
+					return float(hashCell(c, seed)) * (1.0 / 4294967296.0);
+				}
+
+				float2 hash2I(int2 c, uint seed) {
+					uint h = hashCell(c, seed);
+					return float2(float(h & 0xFFFFu), float(h >> 16)) * (1.0 / 65535.0);
+				}
+
+				// ---------------------------------------------------------------------
+				//  Value noise / fBm / domain warp
+				// ---------------------------------------------------------------------
+				float vnoise(float2 p, uint seed) {
+					int2   i = int2(floor(p));
+					float2 f = frac(p);
+					float2 u = f * f * (3.0 - 2.0 * f);   // cubic fade (cheaper than quintic)
+
+					float a = hashI(i,              seed);
+					float b = hashI(i + int2(1, 0), seed);
+					float c = hashI(i + int2(0, 1), seed);
+					float d = hashI(i + int2(1, 1), seed);
+					return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+				}
+
+				float fbm(float2 p, uint seed) {
+					const float2x2 R = float2x2(1.6, 1.2, -1.2, 1.6);   // rotation x2 in one matrix
+					float sum = 0.0;
+					float amp = 0.5;
+					[unroll]
+					for (int i = 0; i < WARP_OCTAVES; i++) {
+						sum += amp * vnoise(p, seed + (uint)i * 0x632BE5ABu);
+						p    = mul(R, p);
+						amp *= 0.5;
+					}
+					return sum * (1.0 / (1.0 - exp2(-WARP_OCTAVES)));   // normalise to roughly 0..1
+				}
+
+				// A single warp level: f(p + 4 q(p)), 3 fBm calls (was 5 before, done 3 times)
+				float warped(float2 p, uint seed, out float2 q) {
+					q = float2(fbm(p,                    seed),
+							   fbm(p + float2(5.2, 1.3), seed));
+					return fbm(p + 3.5 * q, seed);
+				}
+
+				// ---------------------------------------------------------------------
+				//  Voronoi 3x3: returns (F1, F2, cell id)
+				// ---------------------------------------------------------------------
+				float3 voronoi(float2 p, uint seed) {
+					int2   n  = int2(floor(p));
+					float2 f  = frac(p);
+					float  f1 = 8.0, f2 = 8.0, id = 0.0;
+
+					[unroll]
+					for (int j = -1; j <= 1; j++) {
+						[unroll]
+						for (int i = -1; i <= 1; i++) {
+							int2   g  = int2(i, j);
+							float2 o  = hash2I(n + g, seed);
+							float2 d  = float2(g) + o - f;
+							float  dd = dot(d, d);
+							if (dd < f1)      { f2 = f1; f1 = dd; id = o.x; }
+							else if (dd < f2) { f2 = dd; }
+						}
+					}
+					return float3(sqrt(f1), sqrt(f2), id);
+				}
+
+				// ---------------------------------------------------------------------
+				float3 hueRotate(float3 c, float a) {          // Rodrigues around the grey axis
+					const float3 k = 0.57735027;
+					float ca = cos(a), sa = sin(a);
+					return c * ca + cross(k, c) * sa + k * dot(k, c) * (1.0 - ca);
+				}
+
+				// ---------------------------------------------------------------------
+				//  Cheap nebula: a few fixed-size steps through a single gyroid
+				// ---------------------------------------------------------------------
+				float gyroid(float3 p) { return dot(sin(p), cos(p.yzx)); }
+
+				float3 nebula(float2 uv, float3 tint, uint seed) {
+					float3 acc = 0.0;
+				#if NEBULA_STEPS > 0
+					float3 ro = float3(uv * 3.0, float(seed & 255u) * 0.37);
+					float3 rd = normalize(float3(uv * 0.6 - 0.3, 1.0));
+					const float dt = 6.0 / NEBULA_STEPS;
+					[unroll]
+					for (int i = 0; i < NEBULA_STEPS; i++) {
+						float  t    = (float(i) + 0.5) * dt;
+						float  d    = abs(gyroid((ro + rd * t) * 2.0));
+						float  dens = exp2(-d * 8.0);
+						float3 band = 0.5 + 0.5 * cos(TAU * (t * 0.15 + float3(0.0, 0.33, 0.67)) + d * 4.0);
+						acc += dens * band * exp2(-t * 0.25);
+					}
+					acc *= tint * (2.0 / NEBULA_STEPS);
+				#endif
+					return acc;
+				}
+
+				// ---------------------------------------------------------------------
+				float4 main(VSOutput input) : SV_TARGET {
+					float3 base = unpackARGB(input.color).rgb;
+					uint   seed = pcg(input.color);
+					float2 px   = input.position.xy;
+					const float SCALE = 0.0035;
+					float2 p = px * SCALE;
+
+					// 1. Height field (one warp)
+					float2 q;
+					float h = warped(p, seed, q);
+
+					// 2. Normal from pixel-quad derivatives instead of two extra warps
+					float3 N = normalize(float3(-ddx(h) / SCALE, -ddy(h) / SCALE, 4.0));
+
+					// 3. Stained-glass cells, with lead lines antialiased by fwidth (no supersampling)
+					float3 v      = voronoi(p * 7.0 + q * 2.0, seed ^ 0x9E3779B9u);
+					float  border = v.y - v.x;
+					float  aa     = fwidth(border);
+					float  glassMask = smoothstep(0.03 - aa, 0.06 + aa, border);
+
+					// 4. Glass colour
+					float3 tint  = max(base, 0.04);
+					float3 glass = saturate(hueRotate(tint, (v.z - 0.5) * 2.2 + (h - 0.5) * 2.5));
+					glass *= 0.25 + 1.6 * h * h;
+					glass += tint * 0.6 * pow(saturate(length(q) * 0.9), 3.0);
+
+					// 5. Nebula behind the glass
+					float3 nebTint = lerp(tint, 1.0 - tint, saturate(length(q) - 0.4));
+					glass += 1.4 * nebula(p * 1.5 + q * 0.4, nebTint, seed);
+
+					// 6. Lighting
+					const float3 L = normalize(float3(-0.45, 0.55, 0.70));
+					const float3 H = normalize(L + float3(0.0, 0.0, 1.0));
+					float  ndl  = saturate(dot(N, L));
+					float  ndh  = saturate(dot(N, H));
+					float  fres = 0.04 + 0.96 * pow(1.0 - N.z, 5.0);
+					float3 film = 0.5 + 0.5 * cos(TAU * (h * 3.0 + float3(0.0, 0.33, 0.67)));
+					float3 lit  = glass * (0.35 + 0.9 * ndl)
+								+ (pow(ndh, 90.0) * 2.5 + fres * 0.8) * lerp(1.0, film, 0.75);
+
+					// 7. Lead lines with a bevel highlight
+					float  profile = saturate(border / 0.06);
+					float  bevel   = sin(profile * PI);
+					bevel *= bevel; bevel *= bevel;
+					float3 lead    = float3(0.025, 0.025, 0.03) + bevel * (0.08 + 0.35 * ndl) * float3(0.9, 0.95, 1.0);
+
+					float3 col = lerp(lead, lit, glassMask);
+
+					// ACES filmic tonemap + dither
+					col  = saturate((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14));
+					col += (hashI(int2(px), 0xABCDu) - 0.5) / 255.0;
+
+					return float4(col, 1.0f);
+				}
+			)";
+}
+
+struct positions_buffer_return {
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11ShaderResourceView> SRV;
+};
+
+positions_buffer_return create_positions_buffer(const std::vector<unsigned int>& positions, ComPtr<ID3D11Device> device) {
+    ComPtr<ID3D11Buffer> buffer;
+    D3D11_BUFFER_DESC desc = {};
+    desc.ByteWidth = static_cast<unsigned int>(positions.size() * sizeof(unsigned int));
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    desc.StructureByteStride = sizeof(DirectX::XMUINT3);
+
+    D3D11_SUBRESOURCE_DATA data = {};
+    data.pSysMem = positions.data();
+
+    device->CreateBuffer(&desc, &data, &buffer);
+
+    ComPtr<ID3D11ShaderResourceView> SRV;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+    srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srv_desc.Buffer.FirstElement = 0;
+    srv_desc.Buffer.NumElements = static_cast<unsigned int>(positions.size() / 3);
+
+    device->CreateShaderResourceView(buffer.Get(), &srv_desc, &SRV);
+
+    return { buffer, SRV };
+}
+
+std::vector<unsigned int> compress_positions_xyz(const std::vector<float>& vertices) {
+    constexpr std::size_t floats_per_vertex = 7;
+    constexpr std::size_t uints_per_triangle = 3;   // [half2 min xy] [half2 max xy] [float min z]
+    const std::size_t num_triangles = vertices.size() / (floats_per_vertex * 3);
+
+    std::vector<unsigned int> result(num_triangles * uints_per_triangle);
+
+    for (std::size_t t = 0; t < num_triangles; t++) {
+        unsigned int* out = result.data() + t * uints_per_triangle;
+        const float* v0 = vertices.data() + t * 3 * floats_per_vertex;
+
+        float minx = v0[0], maxx = v0[0];
+        float miny = v0[1], maxy = v0[1];
+        float minz = v0[2];
+
+        for (std::size_t v = 1; v < 3; v++) {
+            const float* vert = v0 + v * floats_per_vertex;
+            minx = min(minx, vert[0]);
+            maxx = max(maxx, vert[0]);
+            miny = min(miny, vert[1]);
+            maxy = max(maxy, vert[1]);
+            minz = min(minz, vert[2]);
+        }
+
+        out[0] = pack_float2_to_half2(minx, miny);
+        out[1] = pack_float2_to_half2(maxx, maxy);
+        out[2] = std::bit_cast<std::uint32_t>(minz);
+    }
+    return result;
+}
+
+struct positions_xyz_buffer_return {
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11ShaderResourceView> SRV;
+};
+
+positions_xyz_buffer_return create_positions_xyz_buffer(const std::vector<unsigned int>& data_in, ComPtr<ID3D11Device> device) {
+    constexpr unsigned int uints_per_triangle = 5;
+    constexpr unsigned int stride = uints_per_triangle * sizeof(unsigned int); // 24 bytes = uint3x2
+    const unsigned int num_elements = static_cast<unsigned int>(data_in.size() / uints_per_triangle);
+
+    ComPtr<ID3D11Buffer> buffer;
+    D3D11_BUFFER_DESC desc = {};
+    desc.ByteWidth = static_cast<unsigned int>(data_in.size() * sizeof(unsigned int));
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    desc.StructureByteStride = stride;
+
+    D3D11_SUBRESOURCE_DATA data = {};
+    data.pSysMem = data_in.data();
+
+    HRESULT hr = device->CreateBuffer(&desc, &data, &buffer);
+    if (FAILED(hr)) {
+        std::cout << "create_positions_xyz_buffer: CreateBuffer failed (0x" << std::hex << hr << std::dec << ")\n";
+        return {};
+    }
+
+    ComPtr<ID3D11ShaderResourceView> SRV;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+    srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srv_desc.Buffer.FirstElement = 0;
+    srv_desc.Buffer.NumElements = num_elements;
+
+    hr = device->CreateShaderResourceView(buffer.Get(), &srv_desc, &SRV);
+    if (FAILED(hr)) {
+        std::cout << "create_positions_xyz_buffer: CreateShaderResourceView failed (0x" << std::hex << hr << std::dec << ")\n";
+        return {};
+    }
+    return { buffer, SRV };
+}
